@@ -1,0 +1,232 @@
+import { type FilerStatus, FilerStatusInput, filerLabel } from '../leads/components/FilerStatusInput';
+import { z } from 'zod';
+import { Link } from 'react-router';
+import { SourceInvoice } from '@/features/accounts';
+import { useVehicleModelOptions, VEHICLE_STATUSES } from '@/features/crm';
+import { Badge, StatusBadge } from '@/shared/components/ui';
+import { isModuleEnabled } from '@/shared/config';
+import {
+  dealershipFilter,
+  type EntityViewConfig,
+  idField,
+  mono,
+  money,
+  muted,
+  optionalText,
+  statusFilter,
+  strong,
+} from '@/shared/entity';
+import { formatDate, formatDateTime, formatMoney } from '@/shared/lib';
+import { ExpectedDeliveryInput, formatExpectedDelivery, type ExpectedDeliveryValue } from './components/ExpectedDelivery';
+import { OrderClearance } from './components/OrderClearance';
+import { OrderDelivery } from './components/OrderDelivery';
+import { InvoiceBadge, OrderInvoice } from './components/OrderInvoice';
+import { OrderPayments } from './components/OrderPayments';
+import { ExportButtons } from '../exports/ExportButtons';
+import { PaymentTypeBadge } from '../leads/components/PaymentTypeBadge';
+import { OrderLogistics } from './components/OrderLogistics';
+import { OrderDeliveryDocs } from './components/OrderDeliveryDocs';
+import { OrderPdi } from './components/OrderPdi';
+import { OrderStatusSummary } from './components/OrderStatusSummary';
+import { OrderVehicle } from './components/OrderVehicle';
+import { CLEARANCE_LABELS, labelOf, ORDER_STATES, ORDER_TYPES, P } from '../permissions';
+import {
+  type SalesOrder,
+  useGetSalesOrderHistoryQuery,
+  useGetSalesOrderQuery,
+  useGetSalesOrderWorkflowQuery,
+  useListSalesOrdersQuery,
+  useTransitionSalesOrderMutation,
+  useUpdateSalesOrderMutation,
+} from '../salesApi';
+
+/** Raised and not yet delivered: the lead shows "Processing" for these orders. */
+/** An order is booked the moment the Sales Admin raises it: "Ordered" when the customer paid in full, "Booked" for a partial payment. */
+const orderStatusLabel = (o: { status: string; paymentType?: string | null }) => (o.status === 'approved' ? (o.paymentType === 'full' ? 'Ordered' : 'Booked') : undefined);
+
+const ProcessingBadge = ({ status }: { status: string }) => (['draft', 'submitted', 'approved'].includes(status) ? <Badge tone="amber">Processing</Badge> : null);
+
+const commercial = {
+  pboNo: optionalText(40),
+  modelId: idField('Model'),
+  variant: optionalText(80),
+  color: optionalText(40),
+  unitPrice: money('Price'),
+  discount: money('Discount'),
+  bookingAmount: money('Booking amount'),
+  /** A month or a date (sent as expectedDeliveryDate + expectedDeliveryByMonth). */
+  expectedDelivery: z.object({ date: z.string(), byMonth: z.boolean() }).optional(),
+  financingRef: optionalText(80),
+  paymentReference: optionalText(80),
+  /** The customer's filer status (kept on the customer; only the Sales Admin's edit counts). */
+  filerStatus: z.enum(['', 'active', 'inactive']).optional(),
+  notes: optionalText(2000),
+};
+
+export const orderView: EntityViewConfig<SalesOrder> = {
+  singular: 'Sales order',
+  plural: 'Sales orders',
+  basePath: '/sales/orders',
+  entityType: 'sales.order',
+  // Orders are raised by the Admin from a converted lead (see leads/components/LeadOrder), not created here.
+  permissions: { view: [P.ordersViewAll, P.ordersViewOwn], update: [P.ordersUpdate, P.ordersUpdateOwn] },
+  scope: { dealershipKey: 'dealershipId', branchKey: 'branchId' },
+  ownerKey: 'salespersonId',
+  list: {
+    defaultSort: '-createdAt',
+    searchPlaceholder: 'Search PBO / order no., customer name, phone, CNIC or chassis',
+    // Booked between two days; the last 30 days unless another range (or custom dates) is picked.
+    dateRange: { label: 'Booked', fromParam: 'bookedFrom', toParam: 'bookedTo', defaultPreset: '30d' },
+    // Export the orders of the period on screen (every detail, with each payment), and the split by
+    // status (Processing: raised, not yet delivered) for the same period.
+    header: ({ query, periodLabel }) => <OrderStatusSummary query={query} periodLabel={periodLabel} />,
+    // The exports sit in the page header, to the left of "New order".
+    headerActions: ({ query, periodLabel }) => (
+      <div className="[&>div]:mb-0">
+        <ExportButtons kind="orders" query={query} periodLabel={periodLabel} />
+      </div>
+    ),
+    filters: [statusFilter(ORDER_STATES), { param: 'live', label: 'Processing (not delivered)', type: 'boolean' }, { param: 'hasVehicle', label: 'Vehicle allocated', type: 'boolean' }, { param: 'vehicleStage', label: 'Car', type: 'select', options: [...VEHICLE_STATUSES] }, { param: 'orderType', label: 'Type', type: 'select', options: ORDER_TYPES }, { param: 'invoice', label: 'Vehicle invoice', type: 'select', options: [{ value: 'received', label: 'Received' }, { value: 'pending', label: 'Not received yet' }] }, dealershipFilter, { param: 'clearanceStatus', label: 'Delivery clearance', type: 'hidden', chip: (v) => CLEARANCE_LABELS[v]?.label ?? v }],
+    columns: [
+      { key: 'orderNo', header: 'Order', sortKey: 'orderNo', render: (o) => mono(o.orderNo) },
+      { key: 'pboNo', header: 'PBO', render: (o) => mono(o.pboNo) },
+      { key: 'customerName', header: 'Customer', render: (o) => strong(o.customerName) },
+      { key: 'customerMobile', header: 'Contact', render: (o) => <span className="whitespace-nowrap">{o.customerMobile ?? '—'}</span> },
+      { key: 'modelName', header: 'Model', render: (o) => [o.modelName, o.variant].filter(Boolean).join(' ') },
+      { key: 'color', header: 'Color', render: (o) => muted(o.color) },
+      // Entered by the Admin or the Delivery Team once the car is known.
+      {
+        key: 'vehicleIds',
+        header: 'Engine / Chassis',
+        render: (o) =>
+          o.vehicleEngineNo || o.vehicleVin ? (
+            <span className="block font-mono text-xs leading-tight whitespace-nowrap">
+              <span className="block">{o.vehicleEngineNo ?? '—'}</span>
+              <span className="block text-slate-500">{o.vehicleVin ?? '—'}</span>
+            </span>
+          ) : (
+            muted('—')
+          ),
+      },
+      { key: 'createdAt', header: 'Booking date', sortKey: 'createdAt', render: (o) => <span className="whitespace-nowrap">{formatDate(o.createdAt)}</span> },
+      { key: 'totalAmount', header: 'Total', sortKey: 'totalAmount', className: 'text-right tabular-nums', render: (o) => formatMoney(o.totalAmount) },
+      { key: 'balanceDue', header: 'Balance due', className: 'text-right tabular-nums', render: (o) => (o.status === 'delivered' || o.status === 'cancelled' ? muted(o.status === 'delivered' ? 'Delivered' : '—') : Number(o.balanceDue ?? 0) > 0 ? <span className="font-medium text-amber-700">{formatMoney(o.balanceDue ?? '0')}</span> : <span className="text-emerald-700">Paid</span>) },
+      { key: 'salespersonName', header: 'Salesperson', render: (o) => muted(o.salespersonName) },
+      { key: 'referredBy', header: 'Reference', render: (o) => muted(o.referredBy) },
+      { key: 'invoiceNo', header: 'Vehicle invoice', render: (o) => <InvoiceBadge no={o.invoiceNo} hasCar={!!o.vehicleId && ['approved', 'delivered'].includes(o.status)} /> },
+      {
+        key: 'status',
+        header: 'Status',
+        sortKey: 'status',
+        render: (o) => (
+          <span className="inline-flex flex-wrap gap-1">
+            <StatusBadge status={o.status} label={orderStatusLabel(o)} />
+            <ProcessingBadge status={o.status} />
+            <PaymentTypeBadge type={o.paymentType} />
+            {o.clearanceStatus && o.clearanceStatus !== 'none' && <Badge tone={CLEARANCE_LABELS[o.clearanceStatus]!.tone}>{CLEARANCE_LABELS[o.clearanceStatus]!.label}</Badge>}
+          </span>
+        ),
+      },
+      { key: 'expectedDeliveryDate', header: 'Expected delivery', sortKey: 'expectedDeliveryDate', render: (o) => formatExpectedDelivery(o.expectedDeliveryDate, o.expectedDeliveryByMonth) },
+    ],
+  },
+  detail: {
+    title: (o) => o.orderNo,
+    subtitle: (o) => `${o.customerName ?? ''} · ${o.modelName ?? ''}`,
+    fields: [
+      { label: 'Status', value: (o) => <span className="inline-flex flex-wrap gap-1"><StatusBadge status={o.status} label={orderStatusLabel(o)} /><ProcessingBadge status={o.status} /></span> },
+      { label: 'PBO number', value: (o) => o.pboNo },
+      { label: 'Order type', value: (o) => labelOf(ORDER_TYPES, o.orderType) },
+      { label: 'Customer', value: (o) => o.customerName },
+      { label: 'Customer CNIC', value: (o) => o.customerCnic },
+      { label: 'Filer status', value: (o) => filerLabel(o.customerFilerStatus) ?? <span className="text-amber-700">Not entered yet: the Sales Admin enters it</span> },
+      { label: 'Company (corporate)', value: (o) => (o.customerType === 'corporate' ? [o.companyName, o.contactDesignation && `contact: ${o.contactDesignation}`, o.purchaseOrderNo ? `PO ${o.purchaseOrderNo}` : 'no purchase order'].filter(Boolean).join(' · ') : null) },
+      { label: 'Salesperson', value: (o) => o.salespersonName },
+      { label: 'Model', value: (o) => [o.modelName, o.variant, o.color].filter(Boolean).join(' · ') },
+      { label: 'Price', value: (o) => formatMoney(o.unitPrice) },
+      { label: 'Discount', value: (o) => formatMoney(o.discount) },
+      { label: 'Total', value: (o) => <span className="font-semibold">{formatMoney(o.totalAmount)}</span> },
+      { label: 'Booking amount', value: (o) => formatMoney(o.bookingAmount) },
+      { label: 'Payment', value: (o) => <PaymentTypeBadge type={o.paymentType} /> },
+      { label: 'Received / balance', value: (o) => `${formatMoney(o.amountReceived ?? '0')} received · ${Number(o.balanceDue ?? 0) > 0 ? `${formatMoney(o.balanceDue ?? '0')} due` : 'fully paid'}` },
+      { label: 'Expected delivery', value: (o) => formatExpectedDelivery(o.expectedDeliveryDate, o.expectedDeliveryByMonth) },
+      { label: 'Payment reference', value: (o) => o.paymentReference },
+      { label: 'Financing reference', value: (o) => o.financingRef },
+      { label: 'Lead', value: (o) => (o.leadId ? <Link to={`/sales/leads/${o.leadId}`} className="text-brand-700 hover:underline">Open lead</Link> : null) },
+      { label: 'Notes', value: (o) => o.notes },
+      { label: 'Created', value: (o) => formatDateTime(o.createdAt) },
+    ],
+    sections: (o) => (
+      <>
+        <OrderPayments order={o} />
+        <OrderVehicle order={o} />
+        <OrderDeliveryDocs order={o} />
+        <OrderLogistics order={o} />
+        <OrderPdi orderId={o.id} dealershipId={o.dealershipId} branchId={o.branchId} hasCar={!!o.vehicleId} />
+        <OrderClearance order={o} />
+        <OrderDelivery order={o} />
+        <OrderInvoice order={o} />
+        {isModuleEnabled('accounts') && (
+          <SourceInvoice sourceType="sales_order" sourceId={o.id} dealershipId={o.dealershipId} ready={['approved', 'delivered'].includes(o.status)} />
+        )}
+      </>
+    ),
+  },
+  form: {
+    fields: [
+      { name: 'pboNo', label: 'PBO number', type: 'text', hint: 'From the head-office system' },
+      { name: 'modelId', label: 'Model', type: 'select', required: true, useOptions: useVehicleModelOptions },
+      { name: 'variant', label: 'Variant', type: 'text' },
+      { name: 'color', label: 'Colour', type: 'text' },
+      {
+        name: 'expectedDelivery',
+        label: 'Expected delivery',
+        type: 'custom',
+        hint: 'The month (usual) or the exact date the customer can expect the car',
+        render: ({ id, value, onChange, invalid }) => (
+          <ExpectedDeliveryInput id={id} value={(value as ExpectedDeliveryValue | undefined) ?? { date: '', byMonth: true }} onChange={onChange} invalid={invalid} />
+        ),
+      },
+      { name: 'unitPrice', label: 'Price (PKR)', type: 'money', required: true },
+      { name: 'discount', label: 'Discount (PKR)', type: 'money', hint: 'Limited by the group discount policy' },
+      { name: 'bookingAmount', label: 'Booking amount (PKR)', type: 'money' },
+      { name: 'paymentReference', label: 'Payment reference', type: 'text', hint: 'Pay order / cheque / transfer number' },
+      {
+        name: 'filerStatus',
+        label: 'Filer status',
+        type: 'custom',
+        hint: 'Only the Sales Admin enters or changes it',
+        visible: (perm) => perm.can([P.ordersCreate]),
+        render: ({ id, value, onChange, invalid }) => <FilerStatusInput id={id} value={((value as FilerStatus | undefined) ?? '') as FilerStatus} onChange={onChange} invalid={invalid} />,
+      },
+      { name: 'financingRef', label: 'Financing reference', type: 'text', hint: 'Bank / leasing company reference, if financed', span: 2 },
+      { name: 'notes', label: 'Notes', type: 'textarea', span: 2 },
+    ],
+    defaults: { discount: '0', bookingAmount: '0', expectedDelivery: { date: '', byMonth: true } },
+    toFormValues: (o) => ({ ...o, filerStatus: o.customerFilerStatus ?? '', expectedDelivery: { date: o.expectedDeliveryDate ?? '', byMonth: o.expectedDeliveryByMonth } }),
+    createSchema: z.object(commercial),
+  },
+  api: {
+    useList: useListSalesOrdersQuery,
+    useGet: useGetSalesOrderQuery,
+    useHistory: useGetSalesOrderHistoryQuery,
+    update: {
+      useMutation: useUpdateSalesOrderMutation,
+      toArg: (id, v) => {
+        const { expectedDelivery, ...rest } = v as Record<string, unknown> & { expectedDelivery?: ExpectedDeliveryValue };
+        return {
+          id,
+          salesOrderUpdate: {
+            ...rest,
+            filerStatus: (rest.filerStatus as 'active' | 'inactive' | '' | undefined) || undefined,
+            ...(expectedDelivery ? { expectedDeliveryDate: expectedDelivery.date || null, expectedDeliveryByMonth: !!expectedDelivery.date && expectedDelivery.byMonth } : {}),
+          },
+        };
+      },
+    },
+  },
+  workflow: {
+    useDefinition: useGetSalesOrderWorkflowQuery,
+    transition: { useMutation: useTransitionSalesOrderMutation, toArg: (id, action, comment) => ({ id, body: { action, comment } }) },
+  },
+};

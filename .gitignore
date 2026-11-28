@@ -1,0 +1,18 @@
+node_modules/
+dist/
+coverage/
+*.log
+.env
+.env.*
+!backend/.env.example
+.DS_Store
+*.tsbuildinfo
+
+# Prisma Client (generated from prisma/schema.prisma by `prisma generate`)
+backend/src/generated/
+
+# Credentials document: working passwords, never upload
+documents/Ittehad DMS - Logins and Roles*.docx
+
+# Database exports (contain password hashes)
+/ittehad_motors_crm.sql

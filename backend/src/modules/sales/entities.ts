@@ -1,0 +1,1073 @@
+import type { Access } from '../../auth/access';
+import { POLICIES } from '../../config/policies';
+import { query } from '../../db/client';
+import { type SQL, and, eq, inArray, isNull, or, sql } from '../../db/sql';
+import { EntityService, escapeLike } from '../../entity/entityService';
+import { withNames } from '../../entity/names';
+import type { EntityConfig, EntityCtx, Row } from '../../entity/types';
+import { conflict, forbidden, validationError } from '../../lib/errors';
+import { addMoney, cmpMoney, fromPaisa, mulMoney, percentOf, subMoney, toPaisa } from '../../lib/money';
+import { BoolQuery, IdQuery, z } from '../../lib/zod';
+import { DocType, nextDocumentNumber } from '../core/documents';
+import { pakistanToday } from '../../lib/dates';
+import { dealership, user } from '../core/models';
+import { assertActiveModel } from '../master/entities';
+import { customer, vehicle, vehicleDealership, VEHICLE_STATUSES } from '../master/models';
+import { CUSTOMER_ADDRESS, CUSTOMER_CNIC, CUSTOMER_FILER_STATUS, CUSTOMER_MOBILE, CUSTOMER_OCCUPATION, CUSTOMER_NAME, MODEL_NAME, USER_NAME, VEHICLE_LABEL, VEHICLE_STATUS } from '../master/nameSources';
+import { mobileSearchTerm, normalizeIdentifier, normalizeMobile } from '../master/normalize';
+import { findVehicleByIdentifiers, vehicleVisibility } from '../master/repository';
+import { ACTIVE_LEAD_STATES, delivery, lead, LEAD_STATES, LEAD_TEMPERATURES, nextFollowUpAfter, ppfForm, quotation, salesOrder, vehicleVariant } from './models';
+import { SalesPerm as P } from './permissions';
+import { detectModel } from './variantCatalog';
+import { LEAD_NAME, ORDER_INVOICE_NO, ORDER_INVOICE_ON, ORDER_NO, ORDER_VEHICLE_STAGE } from './repository';
+import {
+  DeliverySchema,
+  LeadCreate,
+  LeadSchema,
+  LeadUpdate,
+  PpfFormSchema,
+  PpfFormUpdate,
+  QuotationSchema,
+  QuotationUpdate,
+  VehicleVariantCreate,
+  VehicleVariantSchema,
+  VehicleVariantUpdate,
+  SalesOrderCreate,
+  SalesOrderSchema,
+  SalesOrderUpdate,
+  StockVehicleSchema,
+  StockVehicleUpdate,
+} from './schemas';
+
+const statusFilter = (states: readonly string[]) => ({ key: 'status', schema: z.enum(states as [string, ...string[]]) });
+
+// ---- Search ----------------------------------------------------------------------------------------
+/**
+ * The search box across the sales lists, from the text as typed: names (any part), a phone typed any
+ * way (0300…, +92 300…, with dashes or spaces, or its last digits), a CNIC, PBO / order numbers, and
+ * chassis / engine / registration numbers (with or without dashes).
+ */
+type Search = { text: string; phone: string | null; ident: string | null };
+function searchOf(raw: string): Search {
+  const typed = raw.trim();
+  let digits = typed.replace(/\D/g, '');
+  const numeric = /^[\d\s()+-]+$/.test(typed) && digits.length >= 3;
+  // Phones are matched on their digits without the country / trunk prefix (0300… = 92300…).
+  if (digits.startsWith('0092')) digits = digits.slice(4);
+  else if (digits.startsWith('92') && digits.length >= 12) digits = digits.slice(2);
+  else if (digits.startsWith('0')) digits = digits.slice(1);
+  const ident = normalizeIdentifier(typed);
+  return { text: `%${escapeLike(typed)}%`, phone: numeric && digits ? `%${digits}%` : null, ident: ident.length >= 3 ? `%${ident}%` : null };
+}
+const digitsOf = (col: SQL) => sql`regexp_replace(coalesce(${col}, ''), '\\D', '', 'g')`;
+const phoneLike = (col: SQL, s: Search) => (s.phone ? sql`${digitsOf(col)} like ${s.phone}` : undefined);
+/** The customer: name, email, phone or CNIC. */
+const customerMatches = (customerId: SQL, s: Search) =>
+  sql`exists (select 1 from ${customer} where ${customer.id} = ${customerId} and (${or(
+    sql`${customer.fullName} ilike ${s.text}`,
+    sql`${customer.email} ilike ${s.text}`,
+    phoneLike(customer.mobileNormalized, s),
+    phoneLike(customer.altPhone, s),
+    s.phone ? sql`${customer.cnic} like ${s.phone}` : undefined,
+  )}))`;
+/** The car: chassis (VIN), engine or registration number. */
+const vehicleMatches = (vehicleId: SQL, s: Search) =>
+  s.ident
+    ? sql`exists (select 1 from ${vehicle} where ${vehicle.id} = ${vehicleId} and (${vehicle.vin} ilike ${s.ident} or ${vehicle.engineNo} ilike ${s.ident} or ${vehicle.registrationNo} ilike ${s.ident}))`
+    : undefined;
+/** The sales order: PBO or order number. */
+const orderMatches = (orderId: SQL, s: Search) =>
+  sql`exists (select 1 from ${salesOrder} where ${salesOrder.id} = ${orderId} and (${salesOrder.pboNo} ilike ${s.text} or ${salesOrder.orderNo} ilike ${s.text}))`;
+/** The lead: prospect name or phone, and its order's PBO / order number. */
+const leadMatches = (leadId: SQL, s: Search) =>
+  sql`exists (select 1 from ${lead} where ${lead.id} = ${leadId} and (${or(
+    sql`${lead.prospectName} ilike ${s.text}`,
+    phoneLike(lead.prospectMobileNormalized, s),
+    orderMatches(lead.salesOrderId, s),
+  )}))`;
+
+/** Follow-ups needed before a lead may be marked exhausted (enforced, not advisory). */
+export const MIN_FOLLOW_UPS_TO_EXHAUST = 3;
+export const DUPLICATE_LEAD_MESSAGE = 'Duplicate lead already exists';
+
+/** A customer referenced by a sales document must belong to the same dealership. */
+async function assertCustomerInDealership(ctx: EntityCtx, customerId: number, dealershipId: number) {
+  const c = await ctx.tx.customer.findUnique({ where: { id: customerId }, select: { dealershipId: true } });
+  if (!c || c.dealershipId !== dealershipId) {
+    throw validationError([{ in: 'body', path: 'customerId', message: 'Choose a customer of this dealership' }]);
+  }
+}
+
+/**
+ * Logging a lead for someone else: only team leaders (who see every lead there), and only for staff
+ * who work their own leads at that dealership (Salesperson, CRO).
+ */
+async function assertCanLogFor(ctx: EntityCtx, ownerId: number, dealershipId: number) {
+  if (!ctx.access.canIn(P.leadsViewAll, { dealershipId })) throw forbidden('You can only log leads for yourself');
+  const rows = await query(ctx.tx, sql`
+    select 1 from core.user_role ur
+      join core.role_permission rp on rp.role_id = ur.role_id
+      join core.permission p on p.id = rp.permission_id
+      join core."user" u on u.id = ur.user_id
+     where ur.user_id = ${ownerId} and ur.dealership_id = ${dealershipId} and u.is_active and p.code = ${P.leadsConvertOwn}
+       -- not another team leader (they see every lead)
+       and not exists (select 1 from core.user_role ur2
+                         join core.role_permission rp2 on rp2.role_id = ur2.role_id
+                         join core.permission p2 on p2.id = rp2.permission_id
+                        where ur2.user_id = ${ownerId} and ur2.dealership_id = ${dealershipId} and p2.code = ${P.leadsViewAll})
+     limit 1`);
+  if (!rows.length) throw validationError([{ in: 'body', path: 'ownerId', message: 'Choose a salesperson of this dealership' }]);
+}
+
+/** Assigning a record to someone else requires the "all" update permission there. */
+function assertCanAssign(ctx: EntityCtx, assigneeId: unknown, perm: string, target: { dealershipId: number; branchId: number | null }) {
+  if (assigneeId !== undefined && assigneeId !== ctx.access.userId && !ctx.access.canIn(perm, target)) {
+    throw forbidden('You can only assign records to yourself');
+  }
+}
+
+/**
+ * Duplicate control: a phone number may have only one active lead per dealership. The existing
+ * lead is looked up regardless of who owns it (RLS still confines it to the dealership); its id is
+ * returned only to callers who may open it (e.g. the Assistant Manager), others can escalate.
+ */
+export async function assertNoActiveLead(ctx: EntityCtx, dealershipId: number, mobileNormalized: string, exceptId?: number) {
+  const existing = await ctx.tx.lead.findFirst({
+    where: {
+      dealershipId,
+      prospectMobileNormalized: mobileNormalized,
+      status: { in: [...ACTIVE_LEAD_STATES] },
+      ...(exceptId ? { id: { not: exceptId } } : {}),
+    },
+    select: { id: true, escalatedAt: true },
+  });
+  if (!existing) return;
+  const [visible] = await query<{ id: number; ownerName: string }>(
+    ctx.tx,
+    sql`select ${lead.id} as id, ${user.fullName} as "ownerName"
+          from ${lead} join ${user} on ${user.id} = ${lead.ownerId}
+         where ${lead.id} = ${existing.id} and ${leads.viewCondition(ctx.access)}`,
+  );
+  throw conflict(DUPLICATE_LEAD_MESSAGE, {
+    duplicate: true,
+    escalated: !!existing.escalatedAt,
+    existingId: visible ? existing.id : undefined,
+    // Who has it (only for those who may open it, e.g. a team leader).
+    ownerName: visible ? visible.ownerName : undefined,
+  });
+}
+
+// =============================================================================
+// Leads
+// =============================================================================
+export const leadEntity: EntityConfig = {
+  entityType: 'sales.lead',
+  module: 'sales',
+  path: 'leads',
+  names: { singular: 'Lead', plural: 'Leads' },
+  table: lead,
+  schemas: { read: LeadSchema, create: LeadCreate, update: LeadUpdate },
+  permissions: {
+    view: P.leadsViewAll,
+    viewOwn: P.leadsViewOwn,
+    // The Admin sees a lead only once it is converted (to raise the order).
+    viewWhen: [
+      { code: P.leadsViewConverted, condition: inArray(lead.status, ['converted', 'processing', 'completed']) },
+      // The CRO calls every social media (Meta ad) lead of the dealership, and sees the salespeople's leads (read-only).
+      { code: P.leadsViewSocial, condition: sql`${lead.source} = 'social'` },
+      { code: P.leadsViewTeam, condition: sql`true` },
+      // A salesperson sees (read-only) the social media leads they dealt with.
+      { code: P.leadsViewOwn, condition: sql`${lead.dealtById} = core.app_user_id()` },
+    ],
+    create: P.leadsCreate,
+    update: P.leadsUpdate,
+    updateOwn: P.leadsUpdateOwn,
+  },
+  tenant: { dealershipKey: 'dealershipId', branchKey: 'branchId' },
+  ownerKey: 'ownerId',
+  search: ['prospectName', 'prospectMobileNormalized', 'leadNo'],
+  // Also by email, the sales order's PBO or order number (e.g. the last digits of a PBO), and the
+  // converted customer's CNIC or the car's chassis / engine number.
+  searchExtra: (_p, q) => {
+    const s = searchOf(q);
+    return or(sql`${lead.email} ilike ${s.text}`, sql`${lead.campaignName} ilike ${s.text}`, sql`${lead.city} ilike ${s.text}`, orderMatches(lead.salesOrderId, s), customerMatches(lead.customerId, s), sql`exists (select 1 from ${salesOrder} where ${salesOrder.id} = ${lead.salesOrderId} and ${vehicleMatches(salesOrder.vehicleId, s) ?? sql`false`})`)!;
+  },
+  // Name, or phone typed any way (full or partial, with or without dashes / spaces).
+  normalizeSearch: mobileSearchTerm,
+  filters: {
+    status: statusFilter(LEAD_STATES),
+    ownerId: { key: 'ownerId', schema: IdQuery },
+    source: { key: 'source', schema: z.string().max(20) },
+    // The CRO's tabs: social media (Meta ad) leads, or the salespeople's leads.
+    group: { key: 'source', schema: z.enum(['social', 'salespeople', 'all']), where: (v) => (v === 'all' ? sql`true` : v === 'social' ? sql`${lead.source} = 'social'` : sql`${lead.source} <> 'social'`) },
+    // The Assistant Manager's queue: leads flagged by a duplicate-phone escalation.
+    escalated: { key: 'escalatedAt', schema: BoolQuery, where: (v) => (v ? sql`${lead.escalatedAt} is not null` : sql`${lead.escalatedAt} is null`) },
+    // Test drive done / not done yet.
+    testDriveDone: { key: 'testDriveDone', schema: BoolQuery },
+    // Still open (new, follow-up, visited): the "Open leads" figure.
+    open: {
+      key: 'status',
+      schema: BoolQuery,
+      where: (v) => (v ? sql`${lead.status} in ('new', 'follow_up', 'visited')` : sql`${lead.status} not in ('new', 'follow_up', 'visited')`),
+    },
+    // Converted in a period (dashboard "Converted" tile).
+    convertedFrom: { key: 'convertedAt', schema: z.iso.date(), where: (v) => sql`(${lead.convertedAt} at time zone 'Asia/Karachi')::date >= ${v}::date` },
+    convertedTo: { key: 'convertedAt', schema: z.iso.date(), where: (v) => sql`(${lead.convertedAt} at time zone 'Asia/Karachi')::date <= ${v}::date` },
+    // Logged before a day ("not followed up for over a day").
+    createdBefore: { key: 'createdAt', schema: z.iso.date(), where: (v) => sql`(${lead.createdAt} at time zone 'Asia/Karachi')::date < ${v}::date` },
+    // Where the car on the lead's sales order is (e.g. ready_for_delivery: "let the customer know").
+    vehicleStage: {
+      key: 'salesOrderId',
+      schema: z.enum(VEHICLE_STATUSES),
+      where: (v) =>
+        sql`exists (select 1 from ${salesOrder} join ${vehicle} on ${vehicle.id} = ${salesOrder.vehicleId} where ${salesOrder.id} = ${lead.salesOrderId} and ${vehicle.status} = ${v})`,
+    },
+    temperature: { key: 'temperature', schema: z.enum(LEAD_TEMPERATURES) },
+    // Open leads whose follow-up is due today or earlier (the reminder's list).
+    followUpDue: {
+      key: 'nextFollowUpOn',
+      schema: BoolQuery,
+      where: (v) =>
+        v
+          ? sql`${lead.nextFollowUpOn} <= ${pakistanToday()}::date and ${lead.status} in ('new', 'follow_up', 'visited')`
+          : sql`(${lead.nextFollowUpOn} is null or ${lead.nextFollowUpOn} > ${pakistanToday()}::date or ${lead.status} not in ('new', 'follow_up', 'visited'))`,
+    },
+    // Leads logged on one day (Assistant Manager: leads per day).
+    createdOn: { key: 'createdAt', schema: z.iso.date(), where: (v) => sql`(${lead.createdAt} at time zone 'Asia/Karachi')::date = ${v}::date` },
+    // Latest activity (logged, followed up, converted, order raised, delivered, corrected): an old lead
+    // converted today belongs to today. updated_at moves with every change to the lead.
+    activityFrom: { key: 'updatedAt', schema: z.iso.date(), where: (v) => sql`(${lead.updatedAt} at time zone 'Asia/Karachi')::date >= ${v}::date` },
+    activityTo: { key: 'updatedAt', schema: z.iso.date(), where: (v) => sql`(${lead.updatedAt} at time zone 'Asia/Karachi')::date <= ${v}::date` },
+    // "Lost leads": only the lost ones (true) — otherwise they are hidden (see listDefault).
+    // Show all: also completed leads and those whose order is approved (see listDefault).
+    everything: { key: 'status', schema: BoolQuery, where: () => sql`true` },
+    lost: { key: 'status', schema: BoolQuery, where: (v) => (v ? sql`${lead.status} = 'lost'` : sql`${lead.status} <> 'lost'`) },
+    // Appointments on one day (e.g. "today" from Action needed), and upcoming ones (from now on).
+    appointmentOn: { key: 'appointmentAt', schema: z.iso.date(), where: (v) => sql`(${lead.appointmentAt} at time zone 'Asia/Karachi')::date = ${v}::date` },
+    upcomingAppointment: {
+      key: 'appointmentAt',
+      schema: BoolQuery,
+      where: (v) => (v ? sql`${lead.appointmentAt} >= date_trunc('day', now() at time zone 'Asia/Karachi') at time zone 'Asia/Karachi'` : sql`${lead.appointmentAt} is null`),
+    },
+  },
+  // Lost leads are out of the way: listed only when asked for (Lost leads, or the Lost status).
+  // By default the leads list is the work in progress: lost leads, completed ones and those whose sales
+  // order the Manager has approved (they live under Sales orders) are left out unless asked for
+  // (a status, Lost leads, or Show all).
+  listDefault: (f) =>
+    f.status !== undefined || f.lost !== undefined || f.everything === true
+      ? undefined
+      : sql`${lead.status} not in ('lost', 'completed') and not exists (select 1 from ${salesOrder} where ${salesOrder.id} = ${lead.salesOrderId} and ${salesOrder.status} in ('approved', 'delivered'))`,
+  sort: { default: '-updatedAt', keys: ['updatedAt', 'createdAt', 'prospectName', 'status', 'followUpCount', 'convertedAt', 'appointmentAt', 'lostAt', 'nextFollowUpOn'] },
+  workflow: {
+    stateKey: 'status',
+    initial: 'new',
+    states: [
+      { key: 'new', label: 'New' },
+      { key: 'follow_up', label: 'Follow-up' },
+      { key: 'visited', label: 'Visited' },
+      { key: 'converted', label: 'Converted' },
+      { key: 'processing', label: 'Processing' },
+      { key: 'completed', label: 'Completed', terminal: true },
+      { key: 'exhausted', label: 'Exhausted', terminal: true },
+      { key: 'lost', label: 'Lost', terminal: true },
+    ],
+    transitions: [
+      {
+        action: 'exhaust',
+        label: 'Mark exhausted',
+        from: ['new', 'follow_up', 'visited'],
+        to: 'exhausted',
+        permission: P.leadsUpdate,
+        ownPermission: P.leadsUpdateOwn,
+        requiresComment: true,
+        guard: (_ctx, row) =>
+          (row.followUpCount as number) < MIN_FOLLOW_UPS_TO_EXHAUST
+            ? `At least ${MIN_FOLLOW_UPS_TO_EXHAUST} follow-ups are required before a lead is exhausted (${row.followUpCount as number} recorded)`
+            : null,
+      },
+      // Not interested (any follow-up): lost, out of the leads list. Recorded with the follow-up.
+      { action: 'mark_lost', label: 'Mark as lost', from: ['new', 'follow_up', 'visited'], to: 'lost', permission: P.leadsUpdate, ownPermission: P.leadsUpdateOwn, system: true },
+      { action: 'reopen', label: 'Reopen', from: ['exhausted', 'lost'], to: 'follow_up', permission: P.leadsReopen },
+      // Set by the server: follow-ups, conversion and the order lifecycle.
+      { action: 'follow_up', label: 'Follow-up', from: ['new'], to: 'follow_up', permission: P.leadsUpdateOwn, system: true },
+      { action: 'visit', label: 'Visited', from: ['new', 'follow_up', 'visited'], to: 'visited', permission: P.leadsUpdateOwn, system: true },
+      { action: 'convert', label: 'Converted', from: ['new', 'follow_up', 'visited'], to: 'converted', permission: P.leadsConvertOwn, system: true },
+      { action: 'raise_order', label: 'Sales order raised', from: ['converted'], to: 'processing', permission: P.ordersCreate, system: true },
+      { action: 'complete', label: 'Order delivered', from: ['processing'], to: 'completed', permission: P.deliveriesComplete, system: true },
+      { action: 'order_cancelled', label: 'Order cancelled', from: ['processing'], to: 'converted', permission: P.ordersCancel, system: true },
+    ],
+  },
+  hooks: {
+    beforeCreate: async (ctx, data) => {
+      const mobileNormalized = normalizeMobile(String(data.prospectMobile))!;
+      // The customer of a social media lead came to the showroom: no second lead; the social lead becomes Visited
+      // and records who dealt with the customer.
+      const dealer = (data.ownerId as number | undefined) ?? ctx.access.userId;
+      const social = await ctx.tx.lead.findFirst({
+        where: { dealershipId: data.dealershipId as number, prospectMobileNormalized: mobileNormalized, source: 'social', status: { in: ['new', 'follow_up', 'visited'] } },
+        select: { id: true, ownerId: true, dealtById: true, campaignName: true },
+      });
+      if (social && social.ownerId !== dealer && (social.dealtById == null || social.dealtById === dealer)) {
+        // What the customer said is mandatory here: asked for first (nothing is saved until it is given).
+        const said = typeof data.visitRemarks === 'string' ? data.visitRemarks.trim() : '';
+        if (!said) {
+          const cro = await ctx.tx.user.findUnique({ where: { id: social.ownerId }, select: { fullName: true } });
+          throw conflict('This customer is a social media lead: write what the customer said (will buy, will not, needs time…)', {
+            socialLead: true,
+            ownerName: cro?.fullName ?? null,
+            campaignName: social.campaignName ?? null,
+          });
+        }
+        await markSocialLeadVisited(ctx, social.id, dealer, said);
+        return { $existingId: social.id };
+      }
+      await assertNoActiveLead(ctx, data.dealershipId as number, mobileNormalized);
+      if (data.interestedModelId) await assertActiveModel(ctx, data.interestedModelId as number);
+      // A lead belongs to whoever logged it, unless a team leader logs it for a salesperson.
+      const ownerId = (data.ownerId as number | undefined) ?? ctx.access.userId;
+      if (ownerId !== ctx.access.userId) await assertCanLogFor(ctx, ownerId, data.dealershipId as number);
+      // The first follow-up is due 2 days after the lead is logged.
+      return {
+        ...data,
+        ...testDriveDates(data, null),
+        ownerId,
+        prospectMobileNormalized: mobileNormalized,
+        nextFollowUpOn: nextFollowUpAfter(0, pakistanToday()),
+        leadNo: await nextDocumentNumber(ctx.tx, data.dealershipId as number, DocType.lead),
+      };
+    },
+    beforeUpdate: async (ctx, row, patch) => {
+      if (!['new', 'follow_up', 'visited'].includes(row.status as string)) {
+        throw conflict('Only open leads can be edited; converted details are fixed once the Admin has them');
+      }
+      const target = { dealershipId: row.dealershipId as number, branchId: (row.branchId as number | null) ?? null };
+      if (patch.ownerId !== undefined && patch.ownerId !== row.ownerId) assertCanAssign(ctx, patch.ownerId, P.leadsUpdate, target);
+      if (patch.interestedModelId) await assertActiveModel(ctx, patch.interestedModelId as number);
+      if (typeof patch.prospectMobile === 'string') {
+        patch.prospectMobileNormalized = normalizeMobile(patch.prospectMobile);
+        await assertNoActiveLead(ctx, target.dealershipId, patch.prospectMobileNormalized as string, row.id);
+      }
+      return { ...patch, ...testDriveDates(patch, row) };
+    },
+    decorate: async (ctx, rows) => withPreviousPurchases(ctx, await withNames(ctx.tx, rows, {
+        ownerName: { key: 'ownerId', source: USER_NAME },
+        modelName: { key: 'interestedModelId', source: MODEL_NAME },
+        escalatedByName: { key: 'escalatedById', source: USER_NAME },
+        convertedByName: { key: 'convertedById', source: USER_NAME },
+        appointmentSetByName: { key: 'appointmentSetById', source: USER_NAME },
+        lostByName: { key: 'lostById', source: USER_NAME },
+        customerAddress: { key: 'customerId', source: CUSTOMER_ADDRESS },
+        customerCnic: { key: 'customerId', source: CUSTOMER_CNIC },
+        customerFilerStatus: { key: 'customerId', source: CUSTOMER_FILER_STATUS },
+        customerOccupation: { key: 'customerId', source: CUSTOMER_OCCUPATION },
+        createdByName: { key: 'createdById', source: USER_NAME },
+        dealtByName: { key: 'dealtById', source: USER_NAME },
+        orderNo: { key: 'salesOrderId', source: ORDER_NO },
+        // The car's progress (booked → in transit → received → ready), for the salesperson / AM.
+        vehicleStage: { key: 'salesOrderId', source: ORDER_VEHICLE_STAGE },
+        // The vehicle invoice received for the customer's car.
+        invoiceNo: { key: 'salesOrderId', source: ORDER_INVOICE_NO },
+        invoiceReceivedOn: { key: 'salesOrderId', source: ORDER_INVOICE_ON },
+      })),
+  },
+};
+
+/**
+ * A returning customer: cars this customer bought before at the dealership (delivered orders of the
+ * same customer record, or of a customer with the same phone), not counting this lead's own order.
+ */
+async function withPreviousPurchases(ctx: EntityCtx, rows: Row[]): Promise<Row[]> {
+  const ids = rows.map((r) => r.id as number);
+  if (!ids.length) return rows;
+  const counts = await query<{ id: number; n: number }>(
+    ctx.tx,
+    sql`select l.id::int as id, count(distinct o.id)::int as n
+          from ${lead} l
+          join ${salesOrder} o on o.dealership_id = l.dealership_id and o.status = 'delivered' and o.id is distinct from l.sales_order_id
+          left join ${customer} c on c.id = o.customer_id
+         where ${inArray(sql`l.id`, ids)}
+           and (o.customer_id = l.customer_id or c.mobile_normalized = l.prospect_mobile_normalized)
+         group by l.id`,
+  );
+  const byId = new Map(counts.map((c) => [c.id, c.n]));
+  return rows.map((r) => ({ ...r, previousPurchases: byId.get(r.id as number) ?? 0 }));
+}
+
+// =============================================================================
+// Sales orders (raised by the Admin from a converted lead)
+// =============================================================================
+/** Server-computed commercial fields; enforces the discount policy. */
+export function priceOrder(data: Record<string, unknown>, before?: Row) {
+  const unitPrice = String(data.unitPrice ?? before?.unitPrice ?? '0');
+  const discount = String(data.discount ?? before?.discount ?? '0');
+  if (cmpMoney(discount, unitPrice) > 0) throw validationError([{ in: 'body', path: 'discount', message: 'Discount cannot exceed the price' }]);
+  const pct = percentOf(discount, unitPrice);
+  if (pct > POLICIES.sales.maxDiscountPercent) {
+    throw validationError([
+      { in: 'body', path: 'discount', message: `Discount is ${pct}% of the price; the maximum is ${POLICIES.sales.maxDiscountPercent}%` },
+    ]);
+  }
+  return { ...data, totalAmount: subMoney(unitPrice, discount) };
+}
+
+/** Moves the order's lead with it (processing → completed / back to converted). */
+async function moveLead(ctx: EntityCtx, row: Row, action: 'complete' | 'order_cancelled') {
+  if (!row.leadId) return;
+  const l = await ctx.tx.lead.findUnique({ where: { id: row.leadId as number }, select: { status: true } });
+  if (l?.status === 'processing') await leads.transition(ctx, row.leadId as number, action, `Order ${row.orderNo as string}`, { system: true });
+}
+
+export const salesOrderEntity: EntityConfig = {
+  entityType: 'sales.order',
+  module: 'sales',
+  path: 'orders',
+  names: { singular: 'SalesOrder', plural: 'SalesOrders' },
+  table: salesOrder,
+  schemas: { read: SalesOrderSchema, create: SalesOrderCreate, update: SalesOrderUpdate },
+  permissions: {
+    view: P.ordersViewAll,
+    viewOwn: P.ordersViewOwn,
+    create: P.ordersCreate,
+    update: P.ordersUpdate,
+    updateOwn: P.ordersUpdateOwn,
+  },
+  tenant: { dealershipKey: 'dealershipId', branchKey: 'branchId' },
+  ownerKey: 'salespersonId',
+  search: ['orderNo', 'pboNo'],
+  // Also by the customer (name, phone, CNIC, email) and the car (chassis, engine, registration).
+  searchExtra: (_p, q) => {
+    const s = searchOf(q);
+    return or(customerMatches(salesOrder.customerId, s), vehicleMatches(salesOrder.vehicleId, s), sql`${salesOrder.color} ilike ${s.text}`)!;
+  },
+  filters: {
+    status: statusFilter(['draft', 'submitted', 'approved', 'delivered', 'cancelled']),
+    orderType: { key: 'orderType', schema: z.enum(['pbo', 'cbo']) },
+    customerId: { key: 'customerId', schema: IdQuery },
+    salespersonId: { key: 'salespersonId', schema: IdQuery },
+    modelId: { key: 'modelId', schema: IdQuery },
+    leadId: { key: 'leadId', schema: IdQuery },
+    // Delivery Team queue: booked and not yet delivered or cancelled (draft, submitted, approved).
+    live: {
+      key: 'status',
+      schema: BoolQuery,
+      where: (v) => (v ? sql`${salesOrder.status} in ('draft', 'submitted', 'approved')` : sql`${salesOrder.status} in ('delivered', 'cancelled')`),
+    },
+    // Not approved yet (draft or submitted): the Manager's approvals.
+    awaitingApproval: {
+      key: 'status',
+      schema: BoolQuery,
+      where: (v) => (v ? sql`${salesOrder.status} in ('draft', 'submitted')` : sql`${salesOrder.status} not in ('draft', 'submitted')`),
+    },
+    // Where the order's car is (e.g. ready_for_delivery: to hand over / approve).
+    vehicleStage: {
+      key: 'vehicleId',
+      schema: z.enum(VEHICLE_STATUSES),
+      where: (v) => sql`exists (select 1 from ${vehicle} where ${vehicle.id} = ${salesOrder.vehicleId} and ${vehicle.status} = ${v})`,
+    },
+    // Orders still waiting for a vehicle (with `live`: the Delivery Team's to-do).
+    hasVehicle: { key: 'vehicleId', schema: BoolQuery, where: (v) => (v ? sql`${salesOrder.vehicleId} is not null` : sql`${salesOrder.vehicleId} is null`) },
+    // The vehicle invoice: received (recorded), or pending (a car on an approved / delivered order, no invoice yet).
+    invoice: {
+      key: 'invoiceNo',
+      schema: z.enum(['received', 'pending']),
+      where: (v) =>
+        v === 'received'
+          ? sql`${salesOrder.invoiceNo} is not null`
+          : sql`(${salesOrder.invoiceNo} is null and ${salesOrder.vehicleId} is not null and ${salesOrder.status} in ('approved', 'delivered'))`,
+    },
+    // Delivery clearance (e.g. requested: waiting for the Sales Admin).
+    clearanceStatus: { key: 'clearanceStatus', schema: z.enum(['none', 'requested', 'approved', 'rejected']) },
+    // Booked between two Pakistan calendar days (inclusive).
+    bookedFrom: { key: 'createdAt', schema: z.iso.date(), where: (v) => sql`(${salesOrder.createdAt} at time zone 'Asia/Karachi')::date >= ${v}::date` },
+    bookedTo: { key: 'createdAt', schema: z.iso.date(), where: (v) => sql`(${salesOrder.createdAt} at time zone 'Asia/Karachi')::date <= ${v}::date` },
+  },
+  sort: { default: '-createdAt', keys: ['createdAt', 'orderNo', 'totalAmount', 'expectedDeliveryDate', 'status'] },
+  workflow: {
+    stateKey: 'status',
+    // An order is booked the moment the Sales Admin raises it: there is no Manager approval. (`draft` and `submitted`
+    // only remain for orders raised before that; a migration moved them to `approved`.) The state key stays `approved`;
+    // screens call it Booked (partial payment) or Ordered (full payment).
+    initial: 'approved',
+    states: [
+      { key: 'draft', label: 'Draft' },
+      { key: 'submitted', label: 'Submitted' },
+      { key: 'approved', label: 'Booked' },
+      { key: 'delivered', label: 'Delivered', terminal: true },
+      { key: 'cancelled', label: 'Cancelled', terminal: true },
+    ],
+    transitions: [
+      {
+        action: 'cancel',
+        label: 'Cancel order',
+        from: ['draft', 'submitted', 'approved'],
+        to: 'cancelled',
+        permission: P.ordersCancel,
+        requiresComment: true,
+        // A scheduled delivery is cancelled with the order, its vehicle freed and its lead reopened.
+        effect: async (ctx, row) => {
+          await ctx.tx.delivery.updateMany({
+            where: { salesOrderId: row.id, status: 'scheduled' },
+            data: { status: 'cancelled', updatedById: ctx.access.userId },
+          });
+          if (row.vehicleId) {
+            await ctx.tx.vehicle.updateMany({ where: { id: row.vehicleId as number }, data: { status: 'available', updatedById: ctx.access.userId } });
+            await ctx.audit({ entityType: 'master.vehicle', entityId: row.vehicleId as number, action: 'status.update', dealershipId: row.dealershipId as number, branchId: null, changes: { status: 'available' } });
+          }
+          await moveLead(ctx, row, 'order_cancelled');
+        },
+      },
+      // Set when the delivery is completed.
+      {
+        action: 'deliver',
+        label: 'Delivered',
+        from: ['approved'],
+        to: 'delivered',
+        permission: P.deliveriesComplete,
+        system: true,
+        effect: (ctx, row) => moveLead(ctx, row, 'complete'),
+      },
+    ],
+  },
+  hooks: {
+    beforeCreate: async (ctx, data) => {
+      const dealershipId = data.dealershipId as number;
+      const target = { dealershipId, branchId: (data.branchId as number | null) ?? null };
+      assertCanAssign(ctx, data.salespersonId, P.ordersUpdate, target);
+      await assertCustomerInDealership(ctx, data.customerId as number, dealershipId);
+      await assertActiveModel(ctx, data.modelId as number);
+      const d = await ctx.tx.dealership.findUnique({ where: { id: dealershipId }, select: { legalEntityId: true, accountingEntityId: true } });
+      return {
+        ...priceOrder(data),
+        salespersonId: data.salespersonId ?? ctx.access.userId,
+        legalEntityId: d?.legalEntityId ?? null,
+        accountingEntityId: d?.accountingEntityId ?? null,
+        orderNo: await nextDocumentNumber(ctx.tx, dealershipId, DocType.salesOrder),
+      };
+    },
+    beforeUpdate: async (ctx, row, patch) => {
+      if (row.status === 'delivered' || row.status === 'cancelled') throw conflict(`The order is ${row.status as string} and can no longer be edited`);
+      const target = { dealershipId: row.dealershipId as number, branchId: (row.branchId as number | null) ?? null };
+      // The filer status lives on the customer and is the Sales Admin's to enter or change (anyone else's value is dropped).
+      const filer = patch.filerStatus as string | undefined;
+      delete patch.filerStatus;
+      if (filer && ctx.access.canIn(P.ordersCreate, target)) {
+        const c = await ctx.tx.customer.findFirst({ where: { id: row.customerId as number }, select: { filerStatus: true } });
+        if (c?.filerStatus !== filer) {
+          await ctx.tx.customer.update({ where: { id: row.customerId as number }, data: { filerStatus: filer, updatedById: ctx.access.userId }, select: { id: true } });
+          await ctx.audit({ entityType: 'master.customer', entityId: row.customerId as number, action: 'update', dealershipId: target.dealershipId, changes: { filerStatus: { from: c?.filerStatus ?? null, to: filer } } });
+        }
+      }
+      if (patch.salespersonId !== undefined && patch.salespersonId !== row.salespersonId) {
+        assertCanAssign(ctx, patch.salespersonId, P.ordersUpdate, target);
+      }
+      if (patch.customerId) await assertCustomerInDealership(ctx, patch.customerId as number, target.dealershipId);
+      if (patch.modelId) await assertActiveModel(ctx, patch.modelId as number);
+      // A PBO number is used once per dealership (a cancelled order frees it).
+      if (typeof patch.pboNo === 'string' && patch.pboNo.trim() && patch.pboNo !== row.pboNo) {
+        const same = await ctx.tx.salesOrder.findFirst({
+          where: { dealershipId: target.dealershipId, pboNo: { equals: patch.pboNo.trim(), mode: 'insensitive' }, status: { not: 'cancelled' }, id: { not: row.id as number } },
+          select: { orderNo: true },
+        });
+        if (same) throw validationError([{ in: 'body', path: 'pboNo', message: `PBO ${patch.pboNo} is already on sales order ${same.orderNo}` }]);
+      }
+      return patch.unitPrice !== undefined || patch.discount !== undefined ? priceOrder(patch, row) : patch;
+    },
+    decorate: async (ctx, rows) => {
+      const named = await withNames(ctx.tx, rows, {
+        customerName: { key: 'customerId', source: CUSTOMER_NAME },
+        customerCnic: { key: 'customerId', source: CUSTOMER_CNIC },
+        customerMobile: { key: 'customerId', source: CUSTOMER_MOBILE },
+        customerFilerStatus: { key: 'customerId', source: CUSTOMER_FILER_STATUS },
+        salespersonName: { key: 'salespersonId', source: USER_NAME },
+        modelName: { key: 'modelId', source: MODEL_NAME },
+        vehicleLabel: { key: 'vehicleId', source: VEHICLE_LABEL },
+        vehicleStatus: { key: 'vehicleId', source: VEHICLE_STATUS },
+        clearanceRequestedByName: { key: 'clearanceRequestedById', source: USER_NAME },
+        clearanceDecidedByName: { key: 'clearanceDecidedById', source: USER_NAME },
+        invoiceReceivedByName: { key: 'invoiceReceivedById', source: USER_NAME },
+      });
+      const orderIds = rows.map((r) => r.id as number);
+      const leadIds = rows.map((r) => r.leadId).filter((x): x is number => typeof x === 'number');
+      const vehicleIds = rows.map((r) => r.vehicleId).filter((x): x is number => typeof x === 'number');
+      const [vs, paid, ls] = await Promise.all([
+        vehicleIds.length ? ctx.tx.vehicle.findMany({ where: { id: { in: vehicleIds } }, select: { id: true, vin: true, engineNo: true } }) : [],
+        // Payments received so far (the balance is what is still due).
+        orderIds.length
+          ? query<{ id: number; received: string }>(ctx.tx, sql`select sales_order_id::int as id, sum(amount)::text as received from sales.order_payment where ${inArray(sql`sales_order_id`, orderIds)} group by sales_order_id`)
+          : [],
+        // Corporate customer details, from the lead.
+        leadIds.length
+          ? ctx.tx.lead.findMany({ where: { id: { in: leadIds } }, select: { id: true, customerType: true, companyName: true, contactDesignation: true, purchaseOrderNo: true, paymentType: true, referredBy: true } })
+          : [],
+      ]);
+      const vById = new Map(vs.map((v) => [v.id, v]));
+      const paidById = new Map(paid.map((p) => [p.id, p.received]));
+      const lById = new Map(ls.map((l) => [l.id, l]));
+      return named.map((r) => {
+        const received = money2(paidById.get(r.id as number) ?? '0');
+        const l = lById.get(r.leadId as number);
+        return {
+          ...r,
+          vehicleVin: vById.get(r.vehicleId as number)?.vin ?? null,
+          vehicleEngineNo: vById.get(r.vehicleId as number)?.engineNo ?? null,
+          amountReceived: received,
+          balanceDue: subMoney(money2(r.totalAmount), received),
+          customerType: l?.customerType ?? 'individual',
+          companyName: l?.companyName ?? null,
+          contactDesignation: l?.contactDesignation ?? null,
+          purchaseOrderNo: l?.purchaseOrderNo ?? null,
+          // Who referred the customer (entered at conversion): the order list's Reference.
+          referredBy: l?.referredBy ?? null,
+          // Partial or full payment, as recorded at conversion; once everything is received it is a full payment.
+          paymentType: cmpMoney(received, '0') > 0 && cmpMoney(subMoney(money2(r.totalAmount), received), '0') <= 0 ? 'full' : (l?.paymentType ?? null),
+        };
+      });
+    },
+  },
+};
+
+// =============================================================================
+// Deliveries
+// =============================================================================
+export const deliveryEntity: EntityConfig = {
+  entityType: 'sales.delivery',
+  module: 'sales',
+  path: 'deliveries',
+  names: { singular: 'Delivery', plural: 'Deliveries' },
+  table: delivery,
+  // Created by scheduling from an order; completed via its own endpoint (see deliveries.ts).
+  schemas: { read: DeliverySchema },
+  permissions: { view: P.deliveriesViewAll, viewOwn: P.deliveriesViewOwn },
+  tenant: { dealershipKey: 'dealershipId', branchKey: 'branchId' },
+  ownerKey: 'salespersonId',
+  search: ['deliveryNo'],
+  // Also by PBO / order number, the customer (name, phone, CNIC, email) and the car (chassis, engine).
+  searchExtra: (_p, q) => {
+    const s = searchOf(q);
+    return or(orderMatches(delivery.salesOrderId, s), customerMatches(delivery.customerId, s), vehicleMatches(delivery.vehicleId, s))!;
+  },
+  filters: {
+    status: statusFilter(['scheduled', 'delivered', 'cancelled']),
+    salesOrderId: { key: 'salesOrderId', schema: IdQuery },
+    // Due: scheduled for today or earlier (Pakistan calendar day).
+    due: {
+      key: 'scheduledDate',
+      schema: BoolQuery,
+      where: (v) => (v ? sql`${delivery.scheduledDate} <= ${pakistanToday()}::date` : sql`${delivery.scheduledDate} > ${pakistanToday()}::date`),
+    },
+    // Handed over in a period (dashboard "Delivered" tile).
+    deliveredFrom: { key: 'deliveredOn', schema: z.iso.date(), where: (v) => sql`${delivery.deliveredOn} >= ${v}::date` },
+    deliveredTo: { key: 'deliveredOn', schema: z.iso.date(), where: (v) => sql`${delivery.deliveredOn} <= ${v}::date` },
+  },
+  sort: { default: 'scheduledDate', keys: ['scheduledDate', 'deliveredOn', 'deliveryNo', 'createdAt'] },
+  workflow: {
+    stateKey: 'status',
+    initial: 'scheduled',
+    states: [
+      { key: 'scheduled', label: 'Scheduled' },
+      { key: 'delivered', label: 'Delivered', terminal: true },
+      { key: 'cancelled', label: 'Cancelled', terminal: true },
+    ],
+    transitions: [
+      { action: 'cancel', label: 'Cancel delivery', from: ['scheduled'], to: 'cancelled', permission: P.deliveriesSchedule, requiresComment: true },
+      // Run by the "complete delivery" endpoint, which records odometer, ownership and activation.
+      { action: 'complete', label: 'Delivered', from: ['scheduled'], to: 'delivered', permission: P.deliveriesComplete, system: true },
+    ],
+  },
+  hooks: {
+    decorate: (ctx, rows) =>
+      withNames(ctx.tx, rows, {
+        orderNo: { key: 'salesOrderId', source: ORDER_NO },
+        customerName: { key: 'customerId', source: CUSTOMER_NAME },
+        salespersonName: { key: 'salespersonId', source: USER_NAME },
+        vehicleLabel: { key: 'vehicleId', source: VEHICLE_LABEL },
+      }),
+  },
+};
+
+// =============================================================================
+// Open stock (Delivery Team): the dealership's undelivered vehicles
+// =============================================================================
+/** Live (not cancelled) order holding each vehicle, with its customer. */
+async function decorateStock(ctx: EntityCtx, rows: Row[]): Promise<Row[]> {
+  const named = await withNames(ctx.tx, rows, { modelName: { key: 'modelId', source: MODEL_NAME } });
+  const ids = rows.map((r) => r.id);
+  if (!ids.length) return named;
+  const orders = await ctx.tx.salesOrder.findMany({
+    where: { vehicleId: { in: ids }, status: { not: 'cancelled' } },
+    select: { vehicleId: true, id: true, orderNo: true, status: true, customerId: true },
+  });
+  const customers = orders.length
+    ? await ctx.tx.customer.findMany({ where: { id: { in: orders.map((o) => o.customerId) } }, select: { id: true, fullName: true } })
+    : [];
+  const links = await query<{ vehicleId: number; dealershipId: number; name: string }>(
+    ctx.tx,
+    sql`select ${vehicleDealership.vehicleId} as "vehicleId", ${vehicleDealership.dealershipId} as "dealershipId", ${dealership.name} as name
+          from ${vehicleDealership} join ${dealership} on ${dealership.id} = ${vehicleDealership.dealershipId}
+         where ${inArray(vehicleDealership.vehicleId, ids)}
+         order by ${vehicleDealership.id}`,
+  );
+  const byVehicle = new Map(orders.map((o) => [o.vehicleId, o]));
+  const names = new Map(customers.map((c) => [c.id, c.fullName]));
+  return named.map((r) => {
+    const o = byVehicle.get(r.id);
+    const link = links.find((l) => l.vehicleId === r.id && ctx.access.canIn(P.stockView, { dealershipId: l.dealershipId })) ?? links.find((l) => l.vehicleId === r.id);
+    return {
+      ...r,
+      dealershipId: link?.dealershipId ?? null,
+      dealershipName: link?.name ?? null,
+      orderId: o?.id ?? null,
+      orderNo: o?.orderNo ?? null,
+      orderStatus: o?.status ?? null,
+      customerName: o ? (names.get(o.customerId) ?? null) : null,
+    };
+  });
+}
+
+const liveOrderExists = sql`exists (select 1 from ${salesOrder} so where so.vehicle_id = ${vehicle.id} and so.status <> 'cancelled')`;
+
+export const stockVehicleEntity: EntityConfig = {
+  entityType: 'sales.stock_vehicle',
+  module: 'sales',
+  path: 'stock',
+  names: { singular: 'StockVehicle', plural: 'StockVehicles' },
+  table: vehicle,
+  // Registered through POST /sales/stock (see services/stock.ts); delivered vehicles leave the stock.
+  schemas: { read: StockVehicleSchema, update: StockVehicleUpdate },
+  permissions: { view: P.stockView, update: P.stockManage },
+  tenant: null,
+  linkedScope: {
+    // Not delivered yet, and not a car bought elsewhere that came for service (those are "delivered", with their customer).
+    view: (access, codes) => and(isNull(vehicle.activatedOn), sql`${vehicle.status} <> 'delivered'`, vehicleVisibility(access, codes))!,
+    writeDealership: async (ctx, row, permission) => {
+      const links = await ctx.tx.vehicleDealership.findMany({ where: { vehicleId: row.id }, select: { dealershipId: true }, orderBy: { id: 'asc' } });
+      return links.find((l) => ctx.access.canIn(permission, { dealershipId: l.dealershipId }))?.dealershipId ?? null;
+    },
+  },
+  search: ['vin', 'engineNo', 'registrationNo'],
+  normalizeSearch: normalizeIdentifier,
+  // Also by the order it is allocated to: PBO / order number or the customer.
+  searchExtra: (_p, q) => {
+    const s = searchOf(q);
+    return sql`exists (select 1 from ${salesOrder} where ${salesOrder.vehicleId} = ${vehicle.id} and ${salesOrder.status} <> 'cancelled' and (${or(sql`${salesOrder.pboNo} ilike ${s.text}`, sql`${salesOrder.orderNo} ilike ${s.text}`, customerMatches(salesOrder.customerId, s))}))`;
+  },
+  filters: {
+    status: { key: 'status', schema: z.enum(VEHICLE_STATUSES) },
+    modelId: { key: 'modelId', schema: IdQuery },
+    dealershipId: {
+      key: 'id',
+      schema: IdQuery,
+      where: (v) => sql`exists (select 1 from ${vehicleDealership} vd where vd.vehicle_id = ${vehicle.id} and vd.dealership_id = ${v as number})`,
+    },
+    // Cars still on their way (booked or in transit): the ones the Delivery Team marks received.
+    incoming: { key: 'status', schema: BoolQuery, where: (v) => (v ? sql`${vehicle.status} in ('booked', 'in_transit')` : sql`${vehicle.status} not in ('booked', 'in_transit')`) },
+    // Cars that have arrived and are not delivered yet: received, ready for delivery, or on hold.
+    arrived: { key: 'status', schema: BoolQuery, where: (v) => (v ? sql`${vehicle.status} in ('received', 'ready_for_delivery', 'hold')` : sql`${vehicle.status} not in ('received', 'ready_for_delivery', 'hold')`) },
+    // Free stock vs. vehicles already on a live order.
+    allocated: { key: 'id', schema: BoolQuery, where: (v) => (v ? liveOrderExists : sql`not ${liveOrderExists}`) },
+  },
+  // Open stock is the free cars: cars already on an order are left out unless asked for ("On an order", a status, or "Not received yet").
+  listDefault: (f) => (f.allocated !== undefined || f.status !== undefined || f.incoming !== undefined || f.arrived !== undefined ? undefined : sql`not ${liveOrderExists}`),
+  sort: { default: '-createdAt', keys: ['createdAt', 'updatedAt', 'vin', 'modelYear', 'status'] },
+  hooks: {
+    beforeUpdate: async (ctx, row, patch) => {
+      const clash = await findVehicleByIdentifiers(ctx.tx, { vin: patch.vin as string | undefined, engineNo: patch.engineNo as string | null | undefined }, row.id);
+      if (clash.length) throw conflict('Another vehicle in the group already has this chassis or engine number');
+      if (patch.modelId !== undefined && patch.modelId !== row.modelId) {
+        const live = await ctx.tx.salesOrder.findFirst({ where: { vehicleId: row.id, status: { not: 'cancelled' } }, select: { id: true } });
+        if (live) throw conflict('The vehicle is on a sales order; release it before changing its model');
+        await assertActiveModel(ctx, patch.modelId as number);
+      }
+      return patch;
+    },
+    decorate: decorateStock,
+  },
+};
+
+export const leads = new EntityService(leadEntity);
+
+/**
+ * A salesperson tried to enter a customer who is already a social media lead (the customer visited): the social
+ * lead becomes Visited, the salesperson is recorded as the one who dealt with the customer (the lead stays with
+ * the CRO, who enters the conversion), a follow-up notes the visit, and the CRO is notified.
+ */
+async function markSocialLeadVisited(ctx: EntityCtx, leadId: number, dealerId: number, said: string) {
+  const l = await ctx.tx.lead.findUnique({ where: { id: leadId }, select: { dealershipId: true, branchId: true, status: true } });
+  const who = await ctx.tx.user.findUnique({ where: { id: dealerId }, select: { fullName: true } });
+  const remarks = `Visited the showroom: dealt with by ${who?.fullName ?? 'a salesperson'} (entered as a walk-in). The customer said: ${said}`;
+  await ctx.tx.leadFollowUp.create({ data: { dealershipId: l!.dealershipId, leadId, outcome: 'visited', remarks, createdById: dealerId } });
+  await ctx.tx.lead.update({
+    where: { id: leadId },
+    data: { dealtById: dealerId, dealtAt: new Date(), followUpCount: { increment: 1 }, lastFollowUpAt: new Date(), updatedById: ctx.access.userId },
+  });
+  if (l!.status !== 'visited') await leads.transition(ctx, leadId, 'visit', remarks, { system: true });
+  await ctx.audit({
+    entityType: 'sales.lead',
+    entityId: leadId,
+    action: 'social.visited',
+    dealershipId: l!.dealershipId,
+    branchId: l!.branchId,
+    changes: { dealtBy: who?.fullName ?? null, status: 'visited' },
+  });
+}
+
+/**
+ * The caller's own leads: the list scope for personal figures (dashboard, today, action needed).
+ * Someone who also sees other people's leads read-only (the CRO) still gets their own numbers.
+ */
+export function personalLeads(access: Access) {
+  const own = access.hasAny([P.leadsViewAll, P.leadsViewConverted]);
+  return own ? leads.viewCondition(access) : and(leads.viewCondition(access), eq(lead.ownerId, access.userId))!;
+}
+export const orders = new EntityService(salesOrderEntity);
+export const deliveries = new EntityService(deliveryEntity);
+export const stock = new EntityService(stockVehicleEntity);
+
+// =============================================================================
+// Customer documents: vehicle quotations and Paint Protection Film (PPF) forms
+// =============================================================================
+// Issued from a lead (services/documents.ts); the salesperson and the Assistant Manager correct them
+// afterwards; the Manager and the Admin view, download and print them. Who created and who last
+// changed each one is on the row, and every change is in its history and the activity log.
+const docTrailNames = {
+  customerName: { key: 'leadId', source: LEAD_NAME },
+  ownerName: { key: 'ownerId', source: USER_NAME },
+  createdByName: { key: 'createdById', source: USER_NAME },
+  updatedByName: { key: 'updatedById', source: USER_NAME },
+};
+const docFilters = (t: typeof quotation | typeof ppfForm) => ({
+  leadId: { key: 'leadId', schema: IdQuery },
+  ownerId: { key: 'ownerId', schema: IdQuery },
+  // Issued between two Pakistan calendar days (inclusive).
+  createdFrom: { key: 'createdAt', schema: z.iso.date(), where: (v: unknown) => sql`(${t.createdAt} at time zone 'Asia/Karachi')::date >= ${v}::date` },
+  createdTo: { key: 'createdAt', schema: z.iso.date(), where: (v: unknown) => sql`(${t.createdAt} at time zone 'Asia/Karachi')::date <= ${v}::date` },
+});
+/**
+ * Test drive done: the day is today unless it was already recorded; not done: no day. Left out of the change:
+ * nothing changes.
+ */
+export function testDriveDates(change: Record<string, unknown>, row: Row | null): Record<string, unknown> {
+  if (change.testDriveDone === undefined) return {};
+  if (change.testDriveDone === false) return { testDriveOn: null };
+  return { testDriveOn: row?.testDriveDone && row.testDriveOn ? row.testDriveOn : pakistanToday() };
+}
+
+/** Always two decimals, like every other amount (9500000 -> 9500000.00). */
+export const money2 = (x: unknown) => fromPaisa(toPaisa(String(x)));
+
+/**
+ * Quotation total = quantity x (price - discount + freight & transit insurance + withholding tax),
+ * with the order's discount rules.
+ */
+export function priceQuotation(data: Record<string, unknown>, before?: Row) {
+  // A charge left empty (null) counts as 0 in the total; a patch that clears it overrides the stored value.
+  const v = (k: string, d: string) => String((k in data ? data[k] : before?.[k]) ?? d);
+  const { totalAmount: net } = priceOrder({ unitPrice: v('unitPrice', '0'), discount: v('discount', '0') }) as { totalAmount: string };
+  const quantity = Number(data.quantity ?? before?.quantity ?? 1);
+  return { ...data, totalAmount: mulMoney(addMoney(net, v('freightInsurance', '0'), v('withholdingTax', '0'), v('nevLevy', '0'), v('cvt', '0')), quantity) };
+}
+
+/**
+ * A variant code picked on a quotation: its description becomes the printed variant. Empty clears
+ * the code (the variant text stays as typed).
+ */
+export async function resolveVariant(ctx: EntityCtx, dealershipId: number, code: string | null | undefined) {
+  if (!code) return { variantCode: null };
+  const v = await ctx.tx.vehicleVariant.findFirst({
+    where: { dealershipId, code: code.trim().toUpperCase(), isActive: true },
+    select: { code: true, description: true, modelId: true },
+  });
+  if (!v) throw validationError([{ in: 'body', path: 'variantCode', message: 'Unknown variant code for this dealership' }]);
+  return { variantCode: v.code, variant: v.description, ...(v.modelId ? { modelId: v.modelId } : {}) };
+}
+
+/**
+ * Where the Ref carries the variant code (a format with a Ref prefix, e.g. Hyundai's "HI"), every
+ * quotation needs a code once the dealership has codes. Jetour / CSM have neither.
+ */
+export async function assertVariantCodeGiven(ctx: EntityCtx, dealershipId: number, code: string | null | undefined, modelId?: number) {
+  if (code) return;
+  const t = await ctx.tx.documentTemplate.findUnique({ where: { dealershipId_kind: { dealershipId, kind: 'quotation' } }, select: { refPrefix: true } });
+  // No saved format: Hyundai's built-in format has the "HI" prefix.
+  const prefix = t ? t.refPrefix : (await brandOf(ctx, dealershipId)) === 'Hyundai' ? 'HI' : null;
+  if (!prefix) return;
+  // With a model: only if that model has codes (e.g. none yet for a new model).
+  const any = await ctx.tx.vehicleVariant.findFirst({ where: { dealershipId, isActive: true, ...(modelId ? { modelId } : {}) }, select: { id: true } });
+  if (any) throw validationError([{ in: 'body', path: 'variantCode', message: 'Choose the variant code (it goes in the Ref), or type the variant under "Other"' }]);
+}
+
+export const quotationEntity: EntityConfig = {
+  entityType: 'sales.quotation',
+  module: 'sales',
+  path: 'quotations',
+  names: { singular: 'Quotation', plural: 'Quotations' },
+  table: quotation,
+  schemas: { read: QuotationSchema, update: QuotationUpdate },
+  permissions: {
+    view: P.quotationsViewAll,
+    viewOwn: P.quotationsViewOwn,
+    create: P.quotationsCreate,
+    update: P.quotationsUpdate,
+    updateOwn: P.quotationsUpdateOwn,
+  },
+  tenant: { dealershipKey: 'dealershipId', branchKey: 'branchId' },
+  ownerKey: 'ownerId',
+  search: ['quotationNo'],
+  // Also by the customer (name, bill-to, phone, email) and the lead (name, phone, PBO).
+  searchExtra: (_p, q) => {
+    const s = searchOf(q);
+    return or(
+      sql`${quotation.customerName} ilike ${s.text}`,
+      sql`${quotation.billTo} ilike ${s.text}`,
+      sql`${quotation.referredBy} ilike ${s.text}`,
+      sql`${quotation.customerEmail} ilike ${s.text}`,
+      phoneLike(quotation.customerMobile, s),
+      leadMatches(quotation.leadId, s),
+    )!;
+  },
+  filters: docFilters(quotation),
+  sort: { default: '-createdAt', keys: ['createdAt', 'updatedAt', 'quotationNo', 'validUntil', 'totalAmount'] },
+  hooks: {
+    // Same price rules as the order (discount within the price and the discount policy); total recomputed.
+    beforeUpdate: async (ctx, row, patch) => {
+      // The customer is written on a quotation without a lead only (otherwise it is the lead's).
+      if (row.leadId) for (const k of ['customerName', 'customerMobile', 'customerEmail']) delete patch[k];
+      // A new quotation date moves the valid-until date with it (the same number of days), unless that was changed too.
+      if (typeof patch.issuedOn === 'string') {
+        const day = (d: unknown) => Date.parse(`${String(d).slice(0, 10)}T00:00:00Z`);
+        const was = (row.issuedOn as string | null) ?? new Date(row.createdAt as string | Date).toLocaleDateString('en-CA', { timeZone: 'Asia/Karachi' });
+        const unchangedValidity = patch.validUntil === undefined || String(patch.validUntil).slice(0, 10) === String(row.validUntil).slice(0, 10);
+        if (unchangedValidity && day(patch.issuedOn) !== day(was)) patch.validUntil = new Date(day(row.validUntil) + (day(patch.issuedOn) - day(was))).toISOString().slice(0, 10);
+      }
+      const requestedModel = patch.modelId as number | undefined;
+      if (requestedModel !== undefined && requestedModel !== row.modelId) await assertActiveModel(ctx, requestedModel);
+      if (patch.variantCode !== undefined) {
+        // As on create: a code, or a typed variant ("Other"), or none when the quoted model has no codes.
+        // Removing a code needs a typed variant with it (the old text was the code's description).
+        const typed = patch.variant !== undefined ? patch.variant : row.variantCode ? null : row.variant;
+        if (!patch.variantCode && !typed) await assertVariantCodeGiven(ctx, row.dealershipId as number, null, (requestedModel ?? row.modelId) as number);
+        const edited = patch.variantCode ? patch.variant : undefined;
+        Object.assign(patch, await resolveVariant(ctx, row.dealershipId as number, patch.variantCode as string | null));
+        // The salesperson may have edited the code's description: keep what they typed.
+        // (An unchanged text sent along with a different code is just the old description: the new code's wins.)
+        if (typeof edited === 'string' && edited.trim() && (edited !== row.variant || patch.variantCode === row.variantCode)) patch.variant = edited;
+        // A picked code belongs to one model: it must be the model asked for.
+        if (requestedModel !== undefined && patch.modelId !== undefined && patch.modelId !== requestedModel) {
+          throw validationError([{ in: 'body', path: 'variantCode', message: 'This variant code belongs to another model: choose a code of the chosen model, or type the variant under "Other"' }]);
+        }
+      }
+      return ['unitPrice', 'discount', 'quantity', 'freightInsurance', 'withholdingTax', 'nevLevy', 'cvt'].some((k) => patch[k] !== undefined) ? priceQuotation(patch, row) : patch;
+    },
+    // The lead's customer; a quotation without a lead: the customer written on it.
+    decorate: async (ctx, rows) =>
+      (await withNames(ctx.tx, rows, { ...docTrailNames, modelName: { key: 'modelId', source: MODEL_NAME } })).map((r, i) => ({
+        ...r,
+        customerName: r.customerName ?? ((rows[i]!.customerName as string | null) || null),
+        // The date printed on it: the one set, or the day it was created (so the edit form shows it).
+        issuedOn: (rows[i]!.issuedOn as string | null) ?? new Date(rows[i]!.createdAt as string | Date).toLocaleDateString('en-CA', { timeZone: 'Asia/Karachi' }),
+      })),
+  },
+};
+
+/** PPF total = amount - discount; the advance cannot exceed it. */
+export function pricePpf(data: Record<string, unknown>, before?: Row) {
+  const amount = String(data.amount ?? before?.amount ?? '0');
+  const discount = String(data.discount ?? before?.discount ?? '0');
+  const advancePaid = String(data.advancePaid ?? before?.advancePaid ?? '0');
+  if (cmpMoney(discount, amount) > 0) throw validationError([{ in: 'body', path: 'discount', message: 'Discount cannot exceed the PPF amount' }]);
+  const totalAmount = subMoney(amount, discount);
+  if (cmpMoney(advancePaid, totalAmount) > 0) throw validationError([{ in: 'body', path: 'advancePaid', message: 'Advance cannot exceed the total' }]);
+  return { ...data, totalAmount };
+}
+
+export const ppfFormEntity: EntityConfig = {
+  entityType: 'sales.ppf_form',
+  module: 'sales',
+  path: 'ppf-forms',
+  names: { singular: 'PPF form', plural: 'PPF forms' },
+  table: ppfForm,
+  schemas: { read: PpfFormSchema, update: PpfFormUpdate },
+  permissions: {
+    view: P.ppfViewAll,
+    viewOwn: P.ppfViewOwn,
+    create: P.ppfCreate,
+    update: P.ppfUpdate,
+    updateOwn: P.ppfUpdateOwn,
+  },
+  tenant: { dealershipKey: 'dealershipId', branchKey: 'branchId' },
+  ownerKey: 'ownerId',
+  search: ['formNo', 'customerName', 'pboNo'],
+  // Also by phone, chassis / engine number, and the lead (name, phone, PBO).
+  searchExtra: (_p, q) => {
+    const s = searchOf(q);
+    return or(
+      phoneLike(ppfForm.customerMobile, s),
+      s.ident ? sql`${ppfForm.chassisNo} ilike ${s.ident} or ${ppfForm.engineNo} ilike ${s.ident}` : undefined,
+      leadMatches(ppfForm.leadId, s),
+    )!;
+  },
+  filters: docFilters(ppfForm),
+  sort: { default: '-createdAt', keys: ['createdAt', 'updatedAt', 'formNo', 'installationDate', 'totalAmount'] },
+  hooks: {
+    beforeUpdate: async (ctx, row, patch) => {
+      // PBO, chassis and engine stay filled in once the lead has a sales order (before, they may be blank).
+      const blank = (['pboNo', 'chassisNo', 'engineNo'] as const).filter((k) => k in patch && !patch[k]);
+      const owning = blank.length && row.leadId ? await ctx.tx.lead.findUnique({ where: { id: row.leadId as number }, select: { salesOrderId: true } }) : null;
+      if (blank.length && owning?.salesOrderId) {
+        const names = { pboNo: 'PBO number', chassisNo: 'chassis number', engineNo: 'engine number' };
+        throw validationError(blank.map((k) => ({ in: 'body' as const, path: k, message: `Enter the ${names[k]}` })));
+      }
+      if (patch.extraFields !== undefined) patch.extraFields = Object.fromEntries(Object.entries((patch.extraFields as Record<string, string>) ?? {}).filter(([k, v]) => k.trim() && String(v).trim()));
+      return patch.amount !== undefined || patch.discount !== undefined || patch.advancePaid !== undefined ? pricePpf(patch, row) : patch;
+    },
+    // The customer's name as written on the voucher; older vouchers: the lead's.
+    decorate: async (ctx, rows) =>
+      (await withNames(ctx.tx, rows, { ...docTrailNames, modelName: { key: 'modelId', source: MODEL_NAME } })).map((r, i) => ({ ...r, customerName: (rows[i]!.customerName as string | null) || r.customerName })),
+  },
+};
+
+// =============================================================================
+// Variant codes (Hyundai): picked on quotations; maintained by the AM / Sales Manager
+// =============================================================================
+export const vehicleVariantEntity: EntityConfig = {
+  entityType: 'sales.vehicle_variant',
+  module: 'sales',
+  path: 'variants',
+  names: { singular: 'Variant code', plural: 'Variant codes' },
+  table: vehicleVariant,
+  schemas: { read: VehicleVariantSchema, create: VehicleVariantCreate, update: VehicleVariantUpdate },
+  permissions: { view: P.variantsView, create: P.templatesManage, update: P.templatesManage },
+  tenant: { dealershipKey: 'dealershipId' },
+  search: ['code', 'description'],
+  filters: {
+    dealershipId: { key: 'dealershipId', schema: IdQuery },
+    modelId: { key: 'modelId', schema: IdQuery },
+    isActive: { key: 'isActive', schema: BoolQuery },
+  },
+  sort: { default: 'code', keys: ['code', 'description', 'updatedAt'] },
+  hooks: {
+    beforeCreate: async (ctx, data) => {
+      await assertVariantCodeFree(ctx, data.dealershipId as number, data.code as string);
+      return { ...data, modelId: data.modelId ?? (await detectModel(ctx.tx, await brandOf(ctx, data.dealershipId as number), data.description as string)) };
+    },
+    beforeUpdate: async (ctx, row, patch) => {
+      if (patch.code !== undefined && patch.code !== row.code) await assertVariantCodeFree(ctx, row.dealershipId as number, patch.code as string);
+      return patch;
+    },
+    decorate: (ctx, rows) => withNames(ctx.tx, rows, { modelName: { key: 'modelId', source: MODEL_NAME } }),
+  },
+};
+
+async function assertVariantCodeFree(ctx: EntityCtx, dealershipId: number, code: string) {
+  const dup = await ctx.tx.vehicleVariant.findFirst({ where: { dealershipId, code }, select: { id: true } });
+  if (dup) throw conflict(`Variant code ${code} already exists`, { existingId: dup.id });
+}
+export async function brandOf(ctx: EntityCtx, dealershipId: number) {
+  const d = await ctx.tx.dealership.findUnique({ where: { id: dealershipId }, select: { brand: true } });
+  return d?.brand ?? '';
+}
+
+export const quotations = new EntityService(quotationEntity);
+export const variants = new EntityService(vehicleVariantEntity);
+export const ppfForms = new EntityService(ppfFormEntity);
